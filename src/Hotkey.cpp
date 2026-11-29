@@ -66,53 +66,26 @@ bool IsWindowsDefaultHotkey(UINT mods, UINT vk) {
     if (mods == (MOD_CONTROL | MOD_ALT) && vk == VK_DELETE) return true;
     return false;
 }
-static HHOOK g_kbHook = nullptr;
+// ----------------------------------------------------------------------------
+//  전역 단축키 등록 (RegisterHotKey 만 사용: 시스템 전체 키 입력이 우리 스레드를 거치지 않음)
+// ----------------------------------------------------------------------------
 static UINT g_hkMods = 0, g_hkVk = 0;
-static bool g_hkHeld = false;
-static bool g_capturing = false;
+static bool g_bound = false;
 
-static bool ModifiersMatch(UINT mods) {
-    bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-    bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-    bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-    bool win = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
-    return ctrl == ((mods & MOD_CONTROL) != 0) &&
-           alt == ((mods & MOD_ALT) != 0) &&
-           shift == ((mods & MOD_SHIFT) != 0) &&
-           win == ((mods & MOD_WIN) != 0);
-}
-
-static LRESULT CALLBACK LowLevelKeyProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code == HC_ACTION && !g_capturing && g_hkVk != 0) {
-        const KBDLLHOOKSTRUCT* kb = (const KBDLLHOOKSTRUCT*)lParam;
-        if (!(kb->flags & LLKHF_INJECTED) && kb->vkCode == g_hkVk) {
-            if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
-                if (ModifiersMatch(g_hkMods)) {
-                    if (!g_hkHeld) {
-                        g_hkHeld = true;
-                        PostMessageW(g_hMsg, WM_APP_HOTKEY, 0, 0);
-                    }
-                    return 1;
-                }
-            } else if (wParam == WM_KEYUP || wParam == WM_SYSKEYUP) {
-                g_hkHeld = false;
-            }
-        }
+void SetHotkeyCaptureMode(bool on) {
+    if (!g_hkVk) return;
+    if (on) {
+        if (g_bound) { UnregisterHotKey(g_hMsg, ID_HOTKEY); g_bound = false; }
+    } else if (!g_bound) {
+        g_bound = RegisterHotKey(g_hMsg, ID_HOTKEY, g_hkMods | MOD_NOREPEAT, g_hkVk) != FALSE;
     }
-    return CallNextHookEx(g_kbHook, code, wParam, lParam);
 }
-
-void SetHotkeyCaptureMode(bool on) { g_capturing = on; }
 
 void UnbindGlobalHotkey() {
     UnregisterHotKey(g_hMsg, ID_HOTKEY);
-    if (g_kbHook) {
-        UnhookWindowsHookEx(g_kbHook);
-        g_kbHook = nullptr;
-    }
     g_hkMods = 0;
     g_hkVk = 0;
-    g_hkHeld = false;
+    g_bound = false;
 }
 
 bool BindGlobalHotkey(const std::wstring& hk) {
@@ -121,9 +94,6 @@ bool BindGlobalHotkey(const std::wstring& hk) {
     if (!RegisterHotKey(g_hMsg, ID_HOTKEY, m | MOD_NOREPEAT, v)) return false;
     g_hkMods = m;
     g_hkVk = v;
-    g_hkHeld = false;
-    if (!g_kbHook)
-        g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyProc, g_hInst, 0);
+    g_bound = true;
     return true;
 }
-

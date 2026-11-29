@@ -1,6 +1,7 @@
 ﻿// Util.cpp
 #include "Common.h"
 #include "Util.h"
+#include <unordered_map>
 
 // ----------------------------------------------------------------------------
 //  문자열 유틸
@@ -76,16 +77,42 @@ bool ParseCommandTarget(const std::wstring& cmdIn, std::wstring& file, std::wstr
     return !file.empty();
 }
 
+// 폴더 열기: explorer.exe 를 CreateProcess 로 직접 실행 (ShellExecute 의 동작 해석 단계 생략)
+static bool LaunchExplorer(const std::wstring& folder) {
+    wchar_t win[MAX_PATH];
+    UINT n = GetWindowsDirectoryW(win, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH || folder.empty()) return false;
+    std::wstring exe = std::wstring(win) + L"\\explorer.exe";
+    // 루트("C:\")처럼 끝이 역슬래시인 경로는 따옴표로 감싸면 \" 로 해석되므로, 공백이 없으면 따옴표를 생략
+    bool needQuote = folder.find_first_of(L" \t&^()") != std::wstring::npos;
+    std::wstring arg = folder;
+    if (needQuote) arg = L"\"" + folder + (folder.back() == L'\\' ? L"\\" : L"") + L"\"";
+    std::wstring cmdline = L"\"" + exe + L"\" " + arg;
+    std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
+    buf.push_back(0);
+    AllowSetForegroundWindow(ASFW_ANY);  // 새로 뜨는 탐색기 창이 뒤로 가지 않도록
+    STARTUPINFOW si = {sizeof(si)};
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 void RunCommand(const std::wstring& cmdIn) {
     std::wstring file, args;
     if (!ParseCommandTarget(cmdIn, file, args)) return;
     DWORD a = GetFileAttributesW(file.c_str());
     if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
         while (file.size() > 3 && (file.back() == L'\\' || file.back() == L'/')) file.pop_back();
-        std::wstring param = L"\"" + file + L"\"";
-        HINSTANCE r = ShellExecuteW(nullptr, L"open", L"explorer.exe", param.c_str(), nullptr, SW_SHOWNORMAL);
-        if ((INT_PTR)r <= 32)
-            MessageBoxW(nullptr, (L"실행할 수 없습니다:\n" + Trim(cmdIn)).c_str(), L"mkRun", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        if (!LaunchExplorer(file)) {  // 폴백: 기존 방식
+            std::wstring param = L"\"" + file + L"\"";
+            HINSTANCE r = ShellExecuteW(nullptr, L"open", L"explorer.exe", param.c_str(), nullptr, SW_SHOWNORMAL);
+            if ((INT_PTR)r <= 32)
+                MessageBoxW(nullptr, (L"실행할 수 없습니다:\n" + Trim(cmdIn)).c_str(), L"mkRun", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        }
         return;
     }
     std::wstring dir;
@@ -99,34 +126,48 @@ void RunCommand(const std::wstring& cmdIn) {
         MessageBoxW(nullptr, (L"실행할 수 없습니다:\n" + Trim(cmdIn)).c_str(), L"mkRun", MB_OK | MB_ICONWARNING | MB_TOPMOST);
 }
 
-HICON GetCommandIcon(const std::wstring& cmdIn, bool isFolder) {
+// 시스템 이미지 리스트 인덱스를 쓰면 HICON 생성/복사/삭제가 없고, 결과를 캐시할 수 있다.
+HIMAGELIST GetSystemSmallImageList() {
     SHFILEINFOW sfi = {};
-    if (isFolder) {
-        if (SHGetFileInfoW(L"folder", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
-                           SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES))
-            return sfi.hIcon;
-        return nullptr;
-    }
+    return (HIMAGELIST)SHGetFileInfoW(L"C:\\", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
+                                      SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+}
+
+static int SysIconIndex(const wchar_t* path, DWORD attr, UINT extra) {
+    SHFILEINFOW sfi = {};
+    if (SHGetFileInfoW(path, attr, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON | extra))
+        return sfi.iIcon;
+    return -1;
+}
+
+static int ComputeCommandIconIndex(const std::wstring& cmdIn, bool isFolder) {
+    if (isFolder) return SysIconIndex(L"folder", FILE_ATTRIBUTE_DIRECTORY, SHGFI_USEFILEATTRIBUTES);
     std::wstring file, args;
     if (ParseCommandTarget(cmdIn, file, args)) {
         if (file.find(L"://") != std::wstring::npos) {
-            if (SHGetFileInfoW(L".html", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
-                               SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES))
-                return sfi.hIcon;
+            int i = SysIconIndex(L".html", FILE_ATTRIBUTE_NORMAL, SHGFI_USEFILEATTRIBUTES);
+            if (i >= 0) return i;
         } else {
             if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
                 wchar_t resolved[MAX_PATH];
                 if (SearchPathW(nullptr, file.c_str(), L".exe", MAX_PATH, resolved, nullptr))
                     file = resolved;
             }
-            if (SHGetFileInfoW(file.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_SMALLICON))
-                return sfi.hIcon;
+            int i = SysIconIndex(file.c_str(), 0, 0);
+            if (i >= 0) return i;
         }
     }
-    if (SHGetFileInfoW(L".exe", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
-                       SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES))
-        return sfi.hIcon;
-    return nullptr;
+    return SysIconIndex(L".exe", FILE_ATTRIBUTE_NORMAL, SHGFI_USEFILEATTRIBUTES);
+}
+
+int GetCommandIconIndex(const std::wstring& cmd, bool isFolder) {
+    static std::unordered_map<std::wstring, int> cache;
+    const std::wstring key = isFolder ? std::wstring(L"\x01") : cmd;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    int idx = ComputeCommandIconIndex(cmd, isFolder);
+    cache.emplace(key, idx);
+    return idx;
 }
 
 // ----------------------------------------------------------------------------

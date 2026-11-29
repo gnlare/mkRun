@@ -67,9 +67,6 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_HOTKEY:
         if (w == ID_HOTKEY) ShowLauncher();
         return 0;
-    case WM_APP_HOTKEY:
-        ShowLauncher();
-        return 0;
     case WM_TRAY:
         if (LOWORD(l) == WM_RBUTTONUP) ShowCtxMenu(h);
         else if (LOWORD(l) == WM_LBUTTONUP) ShowLauncher();
@@ -100,11 +97,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     LoadConfig();
     if (GetFileAttributesW(CfgPath(false).c_str()) == INVALID_FILE_ATTRIBUTES) SaveConfig();
 
-    g_icoBig = MakeIcon(32);
-    g_icoSmall = MakeIcon(16);
+    // 트레이/창 아이콘: 리소스(mkRun.ico) 우선, 실패 시 코드로 생성한 아이콘 사용
+    g_icoBig = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED);
+    g_icoSmall = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED);
+    if (!g_icoBig) g_icoBig = MakeIcon(32);
+    if (!g_icoSmall) g_icoSmall = MakeIcon(16);
     g_fontEdit = CreateFontW(-S(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
-    g_fontList = CreateFontW(-S(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
-    g_fontUI = CreateFontW(-S(11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
+    g_fontList = g_fontEdit;  // 동일 폰트 공유
+    g_fontUI = g_fontEdit;
 
     // 핫키/트레이 메시지 수신용 숨김 창
     WNDCLASSEXW wc = {sizeof(wc)};

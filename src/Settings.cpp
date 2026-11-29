@@ -93,25 +93,16 @@ static void RefreshHot(const std::wstring& selId) {
     g_refreshing = true;
     SendMessageW(g_lvHot, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(g_lvHot);
-    if (g_imlHot) ImageList_RemoveAll(g_imlHot);
     g_hrows.clear();
     Flatten(g_work.root, 0);
     int sel = -1;
     for (int i = 0; i < (int)g_hrows.size(); i++) {
         Node* n = g_hrows[i].node;
-        int imgIdx = -1;
-        if (g_imlHot) {
-            HICON ico = GetCommandIcon(n->command, n->folder);
-            if (ico) {
-                imgIdx = ImageList_AddIcon(g_imlHot, ico);
-                DestroyIcon(ico);
-            }
-        }
         std::wstring t = (n->folder ? (n->expanded ? L"[-] " : L"[+] ") : L"") + n->name;
         LVITEMW it = {};
         it.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_INDENT;
         it.iItem = i;
-        it.iImage = imgIdx;
+        it.iImage = I_IMAGECALLBACK;  // 아이콘은 화면에 보일 때만 지연 조회 (LVN_GETDISPINFO)
         it.iIndent = g_hrows[i].depth;
         it.pszText = const_cast<wchar_t*>(t.c_str());
         ListView_InsertItem(g_lvHot, &it);
@@ -599,7 +590,7 @@ static void DoSave() {
 
     HideLauncher();  // g_cfg 를 교체하므로 런처 상태 초기화
     // 기존 Hotkey Hook 해제 후 신규 등록 (충돌 방지)
-    UnregisterHotKey(g_hMsg, ID_HOTKEY);
+    UnbindGlobalHotkey();
     if (!BindGlobalHotkey(g_work.globalHotkey)) {
         MessageBoxW(g_hSettings, L"단축키를 등록할 수 없습니다. 다른 프로그램이 사용 중일 수 있습니다.\n이전 단축키를 유지합니다.",
                     L"mkRun", MB_OK | MB_ICONWARNING);
@@ -716,7 +707,7 @@ static void BuildSettingsUI() {
     // ---- 페이지 0: 메뉴 핫키 ----
     g_lvHot = Mk(0, WC_LISTVIEWW, L"", LVST | LVS_SHAREIMAGELISTS, 18, 44, 514, 340, IDC_LVHOT);
     ListView_SetExtendedListViewStyle(g_lvHot, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-    g_imlHot = ImageList_Create(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), ILC_COLOR32 | ILC_MASK, 16, 16);
+    g_imlHot = GetSystemSmallImageList();  // 공유 시스템 이미지 리스트 (LVS_SHAREIMAGELISTS: 직접 파괴하지 않음)
     ListView_SetImageList(g_lvHot, g_imlHot, LVSIL_SMALL);
     SetWindowSubclass(g_lvHot, LvScrollProc, 4, 0);
     AddCol(g_lvHot, 0, WTr(L"항목", L"Item"), 230);
@@ -902,7 +893,14 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         NMHDR* nh = (NMHDR*)l;
         if (nh->idFrom == IDC_TAB && nh->code == TCN_SELCHANGE) SwitchTab(TabCtrl_GetCurSel(g_hTab));
         else if (nh->idFrom == IDC_LVHOT) {
-            if (nh->code == LVN_ITEMCHANGED && !g_refreshing) LoadHotEdits();
+            if (nh->code == LVN_GETDISPINFOW) {
+                NMLVDISPINFOW* di = (NMLVDISPINFOW*)l;
+                if ((di->item.mask & LVIF_IMAGE) && di->item.iItem >= 0 && di->item.iItem < (int)g_hrows.size()) {
+                    const Node* n = g_hrows[di->item.iItem].node;
+                    int ix = GetCommandIconIndex(n->command, n->folder);
+                    di->item.iImage = ix >= 0 ? ix : I_IMAGENONE;
+                }
+            } else if (nh->code == LVN_ITEMCHANGED && !g_refreshing) LoadHotEdits();
             else if (nh->code == NM_DBLCLK) {
                 NMITEMACTIVATE* nm = (NMITEMACTIVATE*)l;
                 if (nm->iItem >= 0 && nm->iItem < (int)g_hrows.size()) {
@@ -958,7 +956,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_flashBrush) { DeleteObject(g_flashBrush); g_flashBrush = nullptr; }
         g_edInline = nullptr; g_inlineLv = nullptr; g_inlineRow = -1; g_inlineCol = -1; g_inlineBusy = false;
         SetHotkeyCaptureMode(false);
-        if (g_imlHot) { ImageList_Destroy(g_imlHot); g_imlHot = nullptr; }
+        g_imlHot = nullptr;
         g_hSettings = nullptr;
         for (auto& p : g_pages) p.clear();
         g_catGeneral.clear();

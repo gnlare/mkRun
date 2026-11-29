@@ -23,7 +23,7 @@ struct Config {
 
 inline const wchar_t* Tr(const wchar_t* ko, const wchar_t* en) {
     extern Config g_cfg;
-    return g_cfg.lang == L"en" ? en : ko;
+    return (g_cfg.lang.size() == 2 && g_cfg.lang[0] == L'e') ? en : ko;  // 문자열 비교 없이 판별
 }
 
 

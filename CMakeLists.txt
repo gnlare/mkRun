@@ -1,5 +1,8 @@
 ﻿cmake_minimum_required(VERSION 3.15)
-project(mkRun LANGUAGES CXX)
+project(mkRun VERSION 1.0.1 LANGUAGES CXX)
+if(WIN32)
+    enable_language(RC)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,4 +26,4 @@ else()
     target_link_options(mkRun PRIVATE -municode -static -static-libgcc -static-libstdc++)
 endif()
 
-target_link_libraries(mkRun PRIVATE comctl32 shell32 gdi32 user32 advapi32)
+target_link_libraries(mkRun PRIVATE comctl32 comdlg32 shell32 gdi32 user32 advapi32 dwmapi)

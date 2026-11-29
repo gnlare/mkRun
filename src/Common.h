@@ -31,7 +31,6 @@
 enum {
     ID_HOTKEY = 1,
     WM_TRAY = WM_APP + 1,
-    WM_APP_HOTKEY = WM_APP + 2,
     IDM_ADDKW = 1001, IDM_HOTKEYS, IDM_SETTINGS, IDM_EXIT,
     // 설정 창 컨트롤
     IDC_TAB = 2001, IDC_SAVE, IDC_CLOSE,

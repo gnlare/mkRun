@@ -3,6 +3,14 @@
 #include "Util.h"
 #include "Config.h"
 #include "Launcher.h"
+#include <dwmapi.h>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "dwmapi.lib")
+#endif
+#ifndef DWMWA_TRANSITIONS_FORCEDISABLED
+#define DWMWA_TRANSITIONS_FORCEDISABLED 3
+#endif
 
 HWND g_hMain, g_hEdit, g_hList = nullptr;
 bool g_menuOpen = false;
@@ -27,31 +35,90 @@ static bool g_ignoreChange = false;
 static ULONGLONG g_lastShowTick = 0;
 static const int ROW_H = 24, MAX_VIS = 10;
 
+static bool g_hot = false;                   // 편집 박스가 메뉴 트리거 키로 시작하는지 (핫키 모드) - 캐시
+static std::vector<HWND> g_pool;             // 재사용할 드롭다운 창 풀
+static std::vector<std::wstring> g_kwLower;  // 키워드 소문자 캐시 (ShowLauncher 때 갱신)
+
+// 창 표시/숨김 시 DWM 페이드 전환 끄기 (뜨는 속도 체감 개선)
+static void NoAnim(HWND h) {
+    BOOL on = TRUE;
+    DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &on, sizeof(on));
+}
+
+// ---- GDI 객체 / 백버퍼 캐시 (그릴 때마다 만들고 지우지 않도록) ----
+struct GdiCache {
+    COLORREF bg = CLR_INVALID, border = CLR_INVALID;
+    HBRUSH bgBr = nullptr, borderBr = nullptr, selBr = nullptr, whiteBr = nullptr;
+    HPEN sepPen = nullptr, whitePen = nullptr;
+    HDC dc = nullptr;
+    HBITMAP bm = nullptr;
+    int bw = 0, bh = 0;
+};
+static GdiCache g_gdi;
+
+static void EnsureGdi() {
+    GdiCache& g = g_gdi;
+    if (!g.selBr) {
+        g.selBr = CreateSolidBrush(RGB(0, 90, 170));
+        g.whiteBr = CreateSolidBrush(RGB(255, 255, 255));
+        g.sepPen = CreatePen(PS_SOLID, 1, RGB(110, 110, 110));
+        g.whitePen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+    }
+    if (!g.bgBr || g.bg != g_cfg.bgColor) {
+        if (g.bgBr) DeleteObject(g.bgBr);
+        g.bgBr = CreateSolidBrush(g_cfg.bgColor);
+        g.bg = g_cfg.bgColor;
+    }
+    if (!g.borderBr || g.border != g_cfg.borderColor) {
+        if (g.borderBr) DeleteObject(g.borderBr);
+        g.borderBr = CreateSolidBrush(g_cfg.borderColor);
+        g.border = g_cfg.borderColor;
+    }
+}
+
+static HDC BackBuffer(HDC ref, int w, int h) {
+    GdiCache& g = g_gdi;
+    if (!g.dc) {
+        g.dc = CreateCompatibleDC(ref);
+        SelectObject(g.dc, g_fontList);
+        SetBkMode(g.dc, TRANSPARENT);
+    }
+    if (!g.bm || w > g.bw || h > g.bh) {
+        int nw = std::max(w, g.bw), nh = std::max(h, g.bh);
+        HBITMAP nb = CreateCompatibleBitmap(ref, nw, nh);
+        SelectObject(g.dc, nb);
+        if (g.bm) DeleteObject(g.bm);
+        g.bm = nb; g.bw = nw; g.bh = nh;
+    }
+    return g.dc;
+}
+
 
 static const Node* CurNode() {
     if (g_menus.empty() || !g_menus.back().parent) return &g_cfg.root;
     return g_menus.back().parent;
 }
 
+static wchar_t MenuTriggerKey() {
+    return g_cfg.menuHotkey.empty() ? L'0' : g_cfg.menuHotkey[0];
+}
 static std::wstring GetEditText() { return GetText(g_hEdit); }
 static void SetEditText(const std::wstring& t) {
     g_ignoreChange = true;
+    g_hot = !t.empty() && t[0] == MenuTriggerKey();
     SetWindowTextW(g_hEdit, t.c_str());
     SendMessageW(g_hEdit, EM_SETSEL, (WPARAM)t.size(), (LPARAM)t.size());
     g_ignoreChange = false;
 }
-static wchar_t MenuTriggerKey() {
-    return g_cfg.menuHotkey.empty() ? L'0' : g_cfg.menuHotkey[0];
-}
-static bool IsHotMode() {
-    std::wstring t = GetEditText();
-    return !t.empty() && t[0] == MenuTriggerKey();
-}
+static bool IsHotMode() { return g_hot; }  // 키 입력마다 문자열을 새로 읽지 않도록 캐시 사용
 static bool ListVisible() { return !g_menus.empty() && g_menus[0].hwnd && IsWindowVisible(g_menus[0].hwnd); }
 
 static void PopMenusTo(size_t count) {
     while (g_menus.size() > count) {
-        if (g_menus.back().hwnd) DestroyWindow(g_menus.back().hwnd);
+        if (g_menus.back().hwnd) {  // 파괴하지 않고 숨긴 뒤 풀로 반환 (재사용)
+            ShowWindow(g_menus.back().hwnd, SW_HIDE);
+            g_pool.push_back(g_menus.back().hwnd);
+        }
         g_menus.pop_back();
     }
     g_hList = g_menus.empty() ? nullptr : g_menus[0].hwnd;
@@ -64,8 +131,21 @@ static int FindMenu(HWND h) {
 }
 
 static HWND CreateMenuWnd() {
-    return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"mkRunList", L"", WS_POPUP,
-                           0, 0, S(200), S(100), g_hMain, nullptr, g_hInst, nullptr);
+    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"mkRunList", L"", WS_POPUP,
+                             0, 0, S(200), S(100), g_hMain, nullptr, g_hInst, nullptr);
+    if (h) NoAnim(h);
+    return h;
+}
+static HWND AcquireMenuWnd() {
+    if (!g_pool.empty()) { HWND h = g_pool.back(); g_pool.pop_back(); return h; }
+    return CreateMenuWnd();
+}
+static void PlaceUnderMain(HWND w, int rows) {
+    RECT rc;
+    GetWindowRect(g_hMain, &rc);
+    int h = std::min(rows, MAX_VIS) * S(ROW_H) + 2;
+    InvalidateRect(w, nullptr, FALSE);
+    SetWindowPos(w, HWND_TOPMOST, rc.left, rc.bottom, rc.right - rc.left, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 static void BuildHotRowsFor(const Node* parent, std::vector<Row>& out) {
@@ -84,13 +164,9 @@ static void ShowRootHotMenu() {
     ml.parent = &g_cfg.root;
     ml.isHot = true;
     BuildHotRowsFor(&g_cfg.root, ml.rows);
-    ml.hwnd = CreateMenuWnd();
+    ml.hwnd = AcquireMenuWnd();
     g_hList = ml.hwnd;
-    RECT rc;
-    GetWindowRect(g_hMain, &rc);
-    int n = std::min((int)ml.rows.size(), MAX_VIS);
-    int h = n * S(ROW_H) + 2;
-    SetWindowPos(ml.hwnd, HWND_TOPMOST, rc.left, rc.bottom, rc.right - rc.left, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    PlaceUnderMain(ml.hwnd, (int)ml.rows.size());
     g_menus.push_back(std::move(ml));
 }
 
@@ -100,19 +176,15 @@ static void BuildKeywordRows(const std::wstring& text) {
     ml.parent = nullptr;
     ml.isHot = false;
     std::wstring q = ToLower(text);
-    for (auto& k : g_cfg.keywords)
-        if (ToLower(k.keyword).find(q) != std::wstring::npos) {
-            Row r; r.name = k.keyword; r.command = k.command;
-            ml.rows.push_back(r);
+    for (size_t i = 0; i < g_cfg.keywords.size() && i < g_kwLower.size(); i++)
+        if (g_kwLower[i].find(q) != std::wstring::npos) {
+            Row r; r.name = g_cfg.keywords[i].keyword; r.command = g_cfg.keywords[i].command;
+            ml.rows.push_back(std::move(r));
         }
     if (ml.rows.empty()) return;
-    ml.hwnd = CreateMenuWnd();
+    ml.hwnd = AcquireMenuWnd();
     g_hList = ml.hwnd;
-    RECT rc;
-    GetWindowRect(g_hMain, &rc);
-    int n = std::min((int)ml.rows.size(), MAX_VIS);
-    int h = n * S(ROW_H) + 2;
-    SetWindowPos(ml.hwnd, HWND_TOPMOST, rc.left, rc.bottom, rc.right - rc.left, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    PlaceUnderMain(ml.hwnd, (int)ml.rows.size());
     g_menus.push_back(std::move(ml));
 }
 
@@ -128,6 +200,9 @@ void ShowLauncher() {
     g_lastShowTick = now;
     PopMenusTo(0);
     SetEditText(L"");
+    g_kwLower.clear();
+    g_kwLower.reserve(g_cfg.keywords.size());
+    for (auto& k : g_cfg.keywords) g_kwLower.push_back(ToLower(k.keyword));
     POINT pt; GetCursorPos(&pt);
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi = {sizeof(mi)};
@@ -176,7 +251,7 @@ static void EnterFolder(const Node* n, int folderRowIdx) {
     ml.parent = n;
     ml.isHot = true;
     BuildHotRowsFor(n, ml.rows);
-    ml.hwnd = CreateMenuWnd();
+    ml.hwnd = AcquireMenuWnd();
     int nh = std::min((int)ml.rows.size(), MAX_VIS) * S(ROW_H) + 2;
 
     MONITORINFO mi = {sizeof(mi)};
@@ -185,6 +260,7 @@ static void EnterFolder(const Node* n, int folderRowIdx) {
     if (x + w > mi.rcMonitor.right) x = std::max((int)mi.rcMonitor.left, (int)prc.left - w);
     if (y + nh > mi.rcMonitor.bottom) y = std::max((int)mi.rcMonitor.top, (int)mi.rcMonitor.bottom - nh);
 
+    InvalidateRect(ml.hwnd, nullptr, FALSE);
     SetWindowPos(ml.hwnd, HWND_TOPMOST, x, y, w, nh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     g_menus.push_back(std::move(ml));
     SetEditText(GetEditText() + n->hotkey);
@@ -235,6 +311,7 @@ static void MoveSel(int d) {
 static void OnEditChanged() {
     if (g_ignoreChange) return;
     std::wstring t = GetEditText();
+    g_hot = !t.empty() && t[0] == MenuTriggerKey();
     if (t.empty()) {
         PopMenusTo(0);
         return;
@@ -309,42 +386,31 @@ static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
 
 // 드롭다운 리스트 창 -----------------------------------------------------------
 static void PaintList(HWND h) {
-    int mi = FindMenu(h);
-    if (mi < 0) { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); return; }
-    const MenuLevel& ml = g_menus[mi];
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(h, &ps);
+    int mi = FindMenu(h);
+    if (mi < 0) { EndPaint(h, &ps); return; }
+    const MenuLevel& ml = g_menus[mi];
     RECT rc; GetClientRect(h, &rc);
-    HDC dc = CreateCompatibleDC(hdc);
-    HBITMAP bm = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-    HGDIOBJ ob = SelectObject(dc, bm);
-    HBRUSH bb = CreateSolidBrush(g_cfg.bgColor);
-    FillRect(dc, &rc, bb);
-    DeleteObject(bb);
-    HGDIOBJ of = SelectObject(dc, g_fontList);
-    SetBkMode(dc, TRANSPARENT);
+    EnsureGdi();
+    HDC dc = BackBuffer(hdc, rc.right, rc.bottom);
+    FillRect(dc, &rc, g_gdi.bgBr);
     int rh = S(ROW_H);
     int n = std::min((int)ml.rows.size() - ml.top, MAX_VIS);
     for (int k = 0; k < n; k++) {
         int i = ml.top + k;
         const Row& r = ml.rows[i];
         RECT rr = {1, 1 + k * rh, rc.right - 1, 1 + (k + 1) * rh};
-        if (i == ml.sel && !r.empty) {
-            HBRUSH sb = CreateSolidBrush(RGB(0, 90, 170));
-            FillRect(dc, &rr, sb);
-            DeleteObject(sb);
-        }
+        if (i == ml.sel && !r.empty) FillRect(dc, &rr, g_gdi.selBr);
         RECT nr = rr;
         if (ml.isHot && !r.empty) {
             RECT hr = {rr.left + S(4), rr.top, rr.left + S(30), rr.bottom};
             SetTextColor(dc, RGB(120, 200, 255));
             DrawTextW(dc, r.hot.c_str(), -1, &hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            HPEN pen = CreatePen(PS_SOLID, 1, RGB(110, 110, 110));
-            HGDIOBJ op = SelectObject(dc, pen);
+            HGDIOBJ op = SelectObject(dc, g_gdi.sepPen);
             MoveToEx(dc, rr.left + S(33), rr.top + S(4), nullptr);
             LineTo(dc, rr.left + S(33), rr.bottom - S(4));
             SelectObject(dc, op);
-            DeleteObject(pen);
             nr.left = rr.left + S(40);
         } else nr.left = rr.left + S(8);
         nr.right = rr.right - (r.folder ? S(26) : S(6));
@@ -353,22 +419,14 @@ static void PaintList(HWND h) {
         if (ml.isHot && r.folder) {  // 하위 항목 있음 아이콘 (▶)
             int cx = rr.right - S(14), cy = (rr.top + rr.bottom) / 2;
             POINT pts[3] = {{cx - S(3), cy - S(5)}, {cx - S(3), cy + S(5)}, {cx + S(4), cy}};
-            HBRUSH tb = CreateSolidBrush(RGB(255, 255, 255));
-            HPEN tp = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
-            HGDIOBJ obr = SelectObject(dc, tb), opn = SelectObject(dc, tp);
+            HGDIOBJ obr = SelectObject(dc, g_gdi.whiteBr), opn = SelectObject(dc, g_gdi.whitePen);
             Polygon(dc, pts, 3);
-            SelectObject(dc, obr); SelectObject(dc, opn);
-            DeleteObject(tb); DeleteObject(tp);
+            SelectObject(dc, obr);
+            SelectObject(dc, opn);
         }
     }
-    HBRUSH fb = CreateSolidBrush(g_cfg.borderColor);
-    FrameRect(dc, &rc, fb);
-    DeleteObject(fb);
-    SelectObject(dc, of);
+    FrameRect(dc, &rc, g_gdi.borderBr);
     BitBlt(hdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, ob);
-    DeleteObject(bm);
-    DeleteDC(dc);
     EndPaint(h, &ps);
 }
 
@@ -424,26 +482,19 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
         RECT rc; GetClientRect(h, &rc);
-        HBRUSH bk = CreateSolidBrush(g_cfg.bgColor), wb = CreateSolidBrush(g_cfg.borderColor);
-        FillRect(dc, &rc, bk);
-        FrameRect(dc, &rc, wb);              // 외곽선 2px
+        EnsureGdi();
+        FillRect(dc, &rc, g_gdi.bgBr);
+        FrameRect(dc, &rc, g_gdi.borderBr);  // 외곽선 2px
         InflateRect(&rc, -1, -1);
-        FrameRect(dc, &rc, wb);
-        DeleteObject(bk); DeleteObject(wb);
+        FrameRect(dc, &rc, g_gdi.borderBr);
         EndPaint(h, &ps);
         return 0;
     }
     case WM_CTLCOLOREDIT: {
-        static HBRUSH br = nullptr;
-        static COLORREF brCol = CLR_INVALID;
-        if (!br || brCol != g_cfg.bgColor) {
-            if (br) DeleteObject(br);
-            br = CreateSolidBrush(g_cfg.bgColor);
-            brCol = g_cfg.bgColor;
-        }
+        EnsureGdi();
         SetTextColor((HDC)w, RGB(255, 255, 255));
         SetBkColor((HDC)w, g_cfg.bgColor);
-        return (LRESULT)br;
+        return (LRESULT)g_gdi.bgBr;
     }
     case WM_COMMAND:
         if (LOWORD(w) == 1 && HIWORD(w) == EN_CHANGE) OnEditChanged();
@@ -480,6 +531,7 @@ bool Launcher_Init(HINSTANCE hInst) {
 
     g_hMain = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"mkRunMain", L"mkRun", WS_POPUP,
                               0, 0, S(200), S(30), nullptr, nullptr, hInst, nullptr);
+    NoAnim(g_hMain);
     HDC dc = GetDC(g_hMain);
     HGDIOBJ of = SelectObject(dc, g_fontEdit);
     TEXTMETRICW tm = {};
@@ -492,5 +544,7 @@ bool Launcher_Init(HINSTANCE hInst) {
                               S(8), ey, S(184), eh, g_hMain, (HMENU)1, hInst, nullptr);
     SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_fontEdit, TRUE);
     SetWindowSubclass(g_hEdit, EditProc, 1, 0);
+    for (int i = 0; i < 3; i++)  // 드롭다운 창 미리 생성 (첫 사용 지연 제거)
+        if (HWND w = CreateMenuWnd()) g_pool.push_back(w);
     return g_hMain && g_hEdit;
 }
