@@ -5,6 +5,7 @@
 #include "Config.h"
 #include "Launcher.h"
 #include "Settings.h"
+#include <unordered_map>
 
 static HWND g_hSettings = nullptr;
 
@@ -15,11 +16,13 @@ struct HRow { Node* node; Node* parent; int depth; };
 static std::vector<HRow> g_hrows;
 static std::vector<HWND> g_pages[4];
 static std::vector<HWND> g_catGeneral, g_catAppearance;
-static HWND g_hTab, g_lvHot, g_edHName, g_edHKey, g_edHCmd, g_lvKw, g_edKwK, g_edKwC, g_chkStart, g_edHotkey, g_edMenuHotkey;
+static HWND g_hTab, g_lvHot, g_edHName, g_edHKey, g_edHCmd, g_lvKw, g_edKwK, g_edKwC;
+static HWND g_chkStart, g_chkShowFav, g_edHotkey, g_edMenuHotkey, g_edFavHotkey;
 static HWND g_lbCat, g_btnBorderClr, g_btnBgClr, g_btnLangKo, g_btnLangEn;
 static bool g_keepWork = false;
 static const wchar_t* WTr(const wchar_t* ko, const wchar_t* en) { return g_work.lang == L"en" ? en : ko; }
 static HIMAGELIST g_imlHot = nullptr;
+static HIMAGELIST g_imlFavState = nullptr;
 static HWND g_edInline = nullptr, g_inlineLv = nullptr;
 static int g_inlineRow = -1, g_inlineCol = -1;
 static bool g_inlineBusy = false;
@@ -30,6 +33,73 @@ static const UINT_PTR IDT_FLASH = 1;
 static bool g_flashName = false, g_flashCmd = false;
 static int g_flashCount = 0;
 static HBRUSH g_flashBrush = nullptr;
+static std::unordered_map<std::wstring, std::wstring> g_origHotkeys;
+
+static void CaptureOrigRec(const Node& n) {
+    for (const auto& c : n.children) {
+        g_origHotkeys[c.id] = c.hotkey;
+        CaptureOrigRec(c);
+    }
+}
+static void CaptureOrigHotkeys(const Node& root) {
+    g_origHotkeys.clear();
+    CaptureOrigRec(root);
+}
+static bool IsHotkeyChanged(const Node* n) {
+    if (!n) return false;
+    auto it = g_origHotkeys.find(n->id);
+    return it == g_origHotkeys.end() || it->second != n->hotkey;
+}
+
+// 즐겨찾기 상태 이미지 리스트 생성 (state 1: 미등록 투명, state 2: 금색 별 ★)
+static HIMAGELIST CreateFavStateImageList() {
+    int sz = S(16);
+    HIMAGELIST iml = ImageList_Create(sz, sz, ILC_COLOR32 | ILC_MASK, 2, 0);
+    if (!iml) return nullptr;
+
+    HDC sdc = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(sdc);
+    HBITMAP bmpBlank = CreateCompatibleBitmap(sdc, sz, sz);
+    HBITMAP bmpStar = CreateCompatibleBitmap(sdc, sz, sz);
+    HBITMAP maskBlank = CreateBitmap(sz, sz, 1, 1, nullptr);
+    HBITMAP maskStar = CreateBitmap(sz, sz, 1, 1, nullptr);
+
+    // 1번 이미지: 완전 투명 (비즐겨찾기)
+    HGDIOBJ ob = SelectObject(dc, bmpBlank);
+    RECT rc = {0, 0, sz, sz};
+    FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    SelectObject(dc, maskBlank);
+    PatBlt(dc, 0, 0, sz, sz, WHITENESS);
+
+    // 2번 이미지: 노란색/금색 채워진 별 (즐겨찾기)
+    SelectObject(dc, bmpStar);
+    FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    HFONT f = CreateFontW(-S(13), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI Symbol");
+    HGDIOBJ of = SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 195, 0));
+    DrawTextW(dc, L"★", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(dc, maskStar);
+    PatBlt(dc, 0, 0, sz, sz, WHITENESS);
+    SetTextColor(dc, RGB(0, 0, 0));
+    DrawTextW(dc, L"★", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(dc, of);
+    DeleteObject(f);
+    SelectObject(dc, ob);
+
+    ImageList_Add(iml, bmpBlank, maskBlank);
+    ImageList_Add(iml, bmpStar, maskStar);
+
+    DeleteObject(bmpBlank);
+    DeleteObject(bmpStar);
+    DeleteObject(maskBlank);
+    DeleteObject(maskStar);
+    DeleteDC(dc);
+    ReleaseDC(nullptr, sdc);
+    return iml;
+}
 
 static HWND Mk(int page, const wchar_t* cls, const wchar_t* txt, DWORD st, int x, int y, int w, int h, int id, DWORD ex = 0) {
     HWND c = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_CLIPSIBLINGS | st, S(x), S(y), S(w), S(h),
@@ -66,6 +136,23 @@ static void SwitchTab(int t) {
     }
 }
 
+// --- 명령 입력칸 파일/폴더 드래그앤드롭 서브클래스 -------------------------------
+static LRESULT CALLBACK CmdDropEditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (m == WM_DROPFILES) {
+        HDROP hDrop = (HDROP)w;
+        wchar_t path[MAX_PATH] = {};
+        if (IsWindowEnabled(h) && DragQueryFileW(hDrop, 0, path, MAX_PATH)) {
+            SetWindowTextW(h, path);
+            int len = GetWindowTextLengthW(h);
+            SendMessageW(h, EM_SETSEL, len, len);
+            SetFocus(h);
+        }
+        DragFinish(hDrop);
+        return 0;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
 // --- 숫자 핫키 탭 -------------------------------------------------------------
 static void Flatten(Node& parent, int depth) {
     for (auto& c : parent.children) {
@@ -100,10 +187,12 @@ static void RefreshHot(const std::wstring& selId) {
         Node* n = g_hrows[i].node;
         std::wstring t = (n->folder ? (n->expanded ? L"[-] " : L"[+] ") : L"") + n->name;
         LVITEMW it = {};
-        it.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_INDENT;
+        it.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_INDENT | LVIF_STATE;
         it.iItem = i;
-        it.iImage = I_IMAGECALLBACK;  // 아이콘은 화면에 보일 때만 지연 조회 (LVN_GETDISPINFO)
+        it.iImage = I_IMAGECALLBACK;
         it.iIndent = g_hrows[i].depth;
+        it.state = INDEXTOSTATEIMAGEMASK(n->favorite ? 2 : 1);
+        it.stateMask = LVIS_STATEIMAGEMASK;
         it.pszText = const_cast<wchar_t*>(t.c_str());
         ListView_InsertItem(g_lvHot, &it);
         ListView_SetItemText(g_lvHot, i, 1, const_cast<wchar_t*>(n->hotkey.c_str()));
@@ -117,6 +206,14 @@ static void RefreshHot(const std::wstring& selId) {
     SendMessageW(g_lvHot, WM_SETREDRAW, TRUE, 0);
     g_refreshing = false;
     LoadHotEdits();
+}
+
+static void ToggleHotFav() {
+    int i = HotSel();
+    if (i < 0 || i >= (int)g_hrows.size()) return;
+    Node* n = g_hrows[i].node;
+    n->favorite = !n->favorite;
+    ListView_SetItemState(g_lvHot, i, INDEXTOSTATEIMAGEMASK(n->favorite ? 2 : 1), LVIS_STATEIMAGEMASK);
 }
 
 static bool HotkeyUsed(Node* parent, const std::wstring& hk, const Node* except) {
@@ -152,6 +249,35 @@ static void StartEmptyFlash(bool nameEmpty, bool cmdEmpty) {
     if (g_flashCmd) InvalidateRect(g_edHCmd, nullptr, TRUE);
 }
 
+static wchar_t NextHotkeyChar(wchar_t c) {
+    if (c >= L'0' && c <= L'8') return (wchar_t)(c + 1);
+    if (c == L'9') return L'a';
+    if (c >= L'a' && c <= L'y') return (wchar_t)(c + 1);
+    if (c >= L'A' && c <= L'Y') return (wchar_t)towlower(c + 1);
+    return 0;
+}
+
+static void ShiftHotkeyConflict(Node* parent, const std::wstring& hk, Node* owner) {
+    if (hk.empty()) return;
+    for (auto& c : parent->children) {
+        if (&c == owner) continue;
+        bool match = (c.hotkey.size() == 1 && hk.size() == 1)
+                         ? (towlower(c.hotkey[0]) == towlower(hk[0]))
+                         : (c.hotkey == hk);
+        if (match) {
+            wchar_t next = (c.hotkey.size() == 1) ? NextHotkeyChar(c.hotkey[0]) : 0;
+            if (next == 0) {
+                c.hotkey.clear();
+            } else {
+                std::wstring nextStr(1, next);
+                c.hotkey = nextStr;
+                ShiftHotkeyConflict(parent, nextStr, &c);
+            }
+            break;
+        }
+    }
+}
+
 static void AddHot(bool folder) {
     std::wstring name = Trim(GetText(g_edHName));
     std::wstring hk = Trim(GetText(g_edHKey));
@@ -168,8 +294,8 @@ static void AddHot(bool folder) {
     Node* parent = &g_work.root;
     if (i >= 0 && i < (int)g_hrows.size()) {
         Node* sel = g_hrows[i].node;
-        if (sel->folder) { parent = sel; sel->expanded = true; }  // 선택 폴더의 하위로
-        else parent = g_hrows[i].parent;                           // 항목 선택 시 같은 레벨
+        if (sel->folder) { parent = sel; sel->expanded = true; }
+        else parent = g_hrows[i].parent;
     }
 
     if (hk.empty()) {
@@ -183,10 +309,6 @@ static void AddHot(bool folder) {
             MessageBoxW(g_hSettings, L"핫키는 공백이 아닌 한 글자여야 합니다.", L"mkRun", MB_OK | MB_ICONWARNING);
             return;
         }
-        if (HotkeyUsed(parent, hk, nullptr)) {
-            MessageBoxW(g_hSettings, L"같은 뎁스에 이미 사용 중인 핫키입니다.", L"mkRun", MB_OK | MB_ICONWARNING);
-            return;
-        }
     }
 
     Node n;
@@ -196,6 +318,7 @@ static void AddHot(bool folder) {
     n.name = name;
     n.command = folder ? L"" : cmd;
     parent->children.push_back(n);
+    ShiftHotkeyConflict(parent, hk, &parent->children.back());
     RefreshHot(n.id);
     SetFocus(g_edHName);
     SendMessageW(g_edHName, EM_SETSEL, 0, -1);
@@ -210,14 +333,12 @@ static void ApplyHot() {
     if (hk.size() != 1 || iswspace(hk[0])) {
         MessageBoxW(g_hSettings, L"핫키는 공백이 아닌 한 글자여야 합니다.", L"mkRun", MB_OK | MB_ICONWARNING); return;
     }
-    if (HotkeyUsed(r.parent, hk, r.node)) {
-        MessageBoxW(g_hSettings, L"같은 뎁스에 이미 사용 중인 핫키입니다.", L"mkRun", MB_OK | MB_ICONWARNING); return;
-    }
     if (!r.node->folder && cmd.empty()) {
         MessageBoxW(g_hSettings, L"명령을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING); return;
     }
     r.node->name = name;
     r.node->hotkey = hk;
+    ShiftHotkeyConflict(r.parent, hk, r.node);
     if (!r.node->folder) r.node->command = cmd;
     RefreshHot(r.node->id);
 }
@@ -256,7 +377,10 @@ static void RefreshKw(int sel) {
     ListView_DeleteAllItems(g_lvKw);
     for (int i = 0; i < (int)g_work.keywords.size(); i++) {
         LVITEMW it = {};
-        it.mask = LVIF_TEXT; it.iItem = i;
+        it.mask = LVIF_TEXT | LVIF_STATE;
+        it.iItem = i;
+        it.state = INDEXTOSTATEIMAGEMASK(g_work.keywords[i].favorite ? 2 : 1);
+        it.stateMask = LVIS_STATEIMAGEMASK;
         it.pszText = const_cast<wchar_t*>(g_work.keywords[i].keyword.c_str());
         ListView_InsertItem(g_lvKw, &it);
         ListView_SetItemText(g_lvKw, i, 1, const_cast<wchar_t*>(g_work.keywords[i].command.c_str()));
@@ -266,6 +390,12 @@ static void RefreshKw(int sel) {
     g_refreshing = false;
     LoadKwEdits();
 }
+static void ToggleKwFav() {
+    int i = KwSel();
+    if (i < 0 || i >= (int)g_work.keywords.size()) return;
+    g_work.keywords[i].favorite = !g_work.keywords[i].favorite;
+    ListView_SetItemState(g_lvKw, i, INDEXTOSTATEIMAGEMASK(g_work.keywords[i].favorite ? 2 : 1), LVIS_STATEIMAGEMASK);
+}
 static bool ReadKwInput(std::wstring& k, std::wstring& c) {
     k = Trim(GetText(g_edKwK));
     c = Trim(GetText(g_edKwC));
@@ -273,7 +403,7 @@ static bool ReadKwInput(std::wstring& k, std::wstring& c) {
         MessageBoxW(g_hSettings, L"키워드와 명령을 모두 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING);
         return false;
     }
-    if (k[0] >= L'0' && k[0] <= L'9') {  // 첫 글자 숫자 금지
+    if (k[0] >= L'0' && k[0] <= L'9') {
         MessageBoxW(g_hSettings, L"키워드의 첫 글자는 숫자로 시작할 수 없습니다.\n(숫자 0으로 시작하면 핫키 모드로 동작합니다.)", L"mkRun", MB_OK | MB_ICONWARNING);
         return false;
     }
@@ -282,7 +412,7 @@ static bool ReadKwInput(std::wstring& k, std::wstring& c) {
 static void AddKw() {
     std::wstring k, c;
     if (!ReadKwInput(k, c)) return;
-    g_work.keywords.push_back({k, c});
+    g_work.keywords.push_back({k, c, false});
     RefreshKw((int)g_work.keywords.size() - 1);
     SetWindowTextW(g_edKwK, L""); SetWindowTextW(g_edKwC, L"");
     SetFocus(g_edKwK);
@@ -292,7 +422,8 @@ static void ModKw() {
     if (i < 0) return;
     std::wstring k, c;
     if (!ReadKwInput(k, c)) return;
-    g_work.keywords[i] = {k, c};
+    bool fav = g_work.keywords[i].favorite;
+    g_work.keywords[i] = {k, c, fav};
     RefreshKw(i);
 }
 static void DelKw() {
@@ -321,9 +452,7 @@ static void CloseInlineEdit(bool commit) {
             } else if (col == 1) {
                 if (val.size() != 1 || iswspace(val[0]))
                     MessageBoxW(g_hSettings, L"핫키는 공백이 아닌 한 글자여야 합니다.", L"mkRun", MB_OK | MB_ICONWARNING);
-                else if (HotkeyUsed(r.parent, val, r.node))
-                    MessageBoxW(g_hSettings, L"같은 뎁스에 이미 사용 중인 핫키입니다.", L"mkRun", MB_OK | MB_ICONWARNING);
-                else { r.node->hotkey = val; RefreshHot(r.node->id); }
+                else { r.node->hotkey = val; ShiftHotkeyConflict(r.parent, val, r.node); RefreshHot(r.node->id); }
             } else if (col == 2 && !r.node->folder) {
                 if (val.empty()) MessageBoxW(g_hSettings, L"명령을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING);
                 else { r.node->command = val; RefreshHot(r.node->id); }
@@ -520,6 +649,38 @@ static LRESULT CALLBACK SingleKeyEditProc(HWND h, UINT m, WPARAM w, LPARAM l, UI
     return DefSubclassProc(h, m, w, l);
 }
 
+// --- 즐겨찾기 호출 키 캡처 박스 (Tab, Space, 단일 문자 지원) --------------------
+static LRESULT CALLBACK FavKeyEditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    switch (m) {
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS;
+    case WM_KEYDOWN:
+        if (w == VK_TAB) {
+            SetWindowTextW(h, L"Tab");
+            SendMessageW(h, EM_SETSEL, 3, 3);
+            return 0;
+        }
+        if (w == VK_SPACE) {
+            SetWindowTextW(h, L"Space");
+            SendMessageW(h, EM_SETSEL, 5, 5);
+            return 0;
+        }
+        break;
+    case WM_CHAR:
+        if (w == VK_TAB || w == VK_SPACE) return 0;
+        if (w >= 32 && w != 127) {
+            wchar_t buf[2] = {(wchar_t)w, 0};
+            SetWindowTextW(h, buf);
+            SendMessageW(h, EM_SETSEL, 1, 1);
+            return 0;
+        }
+        return 0;
+    case WM_PASTE: case WM_CUT: case WM_CONTEXTMENU:
+        return 0;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
 // --- 프로그램 탭: 단축키 캡처 박스 ----------------------------------------------
 static LRESULT CALLBACK HkEditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     switch (m) {
@@ -584,12 +745,16 @@ static void DoSave() {
         MessageBoxW(g_hSettings, L"메뉴 핫키 호출 키는 1글자로 입력해 주세요. (기본: 0)", L"mkRun", MB_OK | MB_ICONWARNING);
         return;
     }
+    std::wstring fhk = Trim(GetText(g_edFavHotkey));
+    if (fhk.empty()) fhk = L"Tab";
+
     g_work.runOnStartup = Button_GetCheck(g_chkStart) == BST_CHECKED;
+    g_work.showFavoritesOnLaunch = Button_GetCheck(g_chkShowFav) == BST_CHECKED;
     g_work.globalHotkey = FormatHotkey(m, v);
     g_work.menuHotkey = mhk;
+    g_work.favHotkey = fhk;
 
-    HideLauncher();  // g_cfg 를 교체하므로 런처 상태 초기화
-    // 기존 Hotkey Hook 해제 후 신규 등록 (충돌 방지)
+    HideLauncher();
     UnbindGlobalHotkey();
     if (!BindGlobalHotkey(g_work.globalHotkey)) {
         MessageBoxW(g_hSettings, L"단축키를 등록할 수 없습니다. 다른 프로그램이 사용 중일 수 있습니다.\n이전 단축키를 유지합니다.",
@@ -602,6 +767,8 @@ static void DoSave() {
     if (!SaveConfig())
         MessageBoxW(g_hSettings, L"설정 파일을 저장하지 못했습니다.", L"mkRun", MB_OK | MB_ICONERROR);
     SetStartup(g_cfg.runOnStartup);
+    CaptureOrigHotkeys(g_work.root);
+    InvalidateRect(g_lvHot, nullptr, TRUE);
 }
 
 static void DoExport() {
@@ -645,13 +812,16 @@ static void DoImport() {
     }
     g_cfg = loaded;
     g_work = loaded;
+    CaptureOrigHotkeys(g_work.root);
     if (!SaveConfig())
         MessageBoxW(g_hSettings, L"프로그램 설정 파일을 덮어쓰지 못했습니다.", L"mkRun", MB_OK | MB_ICONERROR);
     SetStartup(g_cfg.runOnStartup);
 
     Button_SetCheck(g_chkStart, g_work.runOnStartup ? BST_CHECKED : BST_UNCHECKED);
+    Button_SetCheck(g_chkShowFav, g_work.showFavoritesOnLaunch ? BST_CHECKED : BST_UNCHECKED);
     SetWindowTextW(g_edHotkey, g_work.globalHotkey.c_str());
     SetWindowTextW(g_edMenuHotkey, g_work.menuHotkey.c_str());
+    SetWindowTextW(g_edFavHotkey, g_work.favHotkey.empty() ? L"Tab" : g_work.favHotkey.c_str());
     Button_SetCheck(g_btnLangKo, g_work.lang == L"en" ? BST_UNCHECKED : BST_CHECKED);
     Button_SetCheck(g_btnLangEn, g_work.lang == L"en" ? BST_CHECKED : BST_UNCHECKED);
     InvalidateRect(g_btnBorderClr, nullptr, TRUE);
@@ -686,7 +856,6 @@ static void PickColor(COLORREF& col, HWND btn) {
 
 // --- 창 생성 --------------------------------------------------------------------
 static void BuildSettingsUI() {
-    // 탭: 메뉴 핫키 / 키워드 / 프로그램 / 도움말
     g_hTab = Mk(-1, WC_TABCONTROLW, L"", WS_VISIBLE | WS_TABSTOP, 8, 8, 534, 26, IDC_TAB);
     const wchar_t* names[4] = {
         WTr(L"메뉴 핫키", L"Menu Hotkeys"),
@@ -704,11 +873,14 @@ static void BuildSettingsUI() {
     const DWORD EDST = ES_AUTOHSCROLL | WS_TABSTOP;
     const DWORD BTN = BS_PUSHBUTTON | WS_TABSTOP;
 
+    g_imlFavState = CreateFavStateImageList();
+
     // ---- 페이지 0: 메뉴 핫키 ----
     g_lvHot = Mk(0, WC_LISTVIEWW, L"", LVST | LVS_SHAREIMAGELISTS, 18, 44, 514, 340, IDC_LVHOT);
     ListView_SetExtendedListViewStyle(g_lvHot, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-    g_imlHot = GetSystemSmallImageList();  // 공유 시스템 이미지 리스트 (LVS_SHAREIMAGELISTS: 직접 파괴하지 않음)
+    g_imlHot = GetSystemSmallImageList();
     ListView_SetImageList(g_lvHot, g_imlHot, LVSIL_SMALL);
+    if (g_imlFavState) ListView_SetImageList(g_lvHot, g_imlFavState, LVSIL_STATE);
     SetWindowSubclass(g_lvHot, LvScrollProc, 4, 0);
     AddCol(g_lvHot, 0, WTr(L"항목", L"Item"), 230);
     AddCol(g_lvHot, 1, WTr(L"핫키", L"Key"), 54);
@@ -720,50 +892,59 @@ static void BuildSettingsUI() {
     SendMessageW(g_edHKey, EM_LIMITTEXT, 1, 0);
     SetWindowSubclass(g_edHKey, SingleKeyEditProc, 6, 0);
     Mk(0, L"STATIC", WTr(L"명령", L"Cmd"), SS_LEFT, 262, 400, 34, 20, 0);
-    g_edHCmd = Mk(0, L"EDIT", L"", EDST, 298, 396, 234, 24, IDC_EDHCMD, WS_EX_CLIENTEDGE);
+    g_edHCmd = Mk(0, L"EDIT", L"", EDST, 298, 396, 234, 24, IDC_EDHCMD, WS_EX_CLIENTEDGE | WS_EX_ACCEPTFILES);
+    SetWindowSubclass(g_edHCmd, CmdDropEditProc, 8, 0);
     Mk(0, L"BUTTON", WTr(L"폴더 추가", L"Add Folder"), BTN, 18, 432, 90, 28, IDC_ADDFOLDER);
     Mk(0, L"BUTTON", WTr(L"항목 추가", L"Add Item"), BTN, 114, 432, 90, 28, IDC_ADDITEM);
-    Mk(0, L"BUTTON", WTr(L"수정 적용", L"Apply"), BTN, 210, 432, 90, 28, IDC_APPLYH);
-    Mk(0, L"BUTTON", WTr(L"삭제", L"Delete"), BTN, 306, 432, 90, 28, IDC_DELH);
+
+    Mk(0, L"BUTTON", WTr(L"수정", L"Apply"), BTN, 250, 432, 90, 28, IDC_APPLYH);
+    Mk(0, L"BUTTON", WTr(L"삭제", L"Delete"), BTN, 346, 432, 90, 28, IDC_DELH);
+    Mk(0, L"BUTTON", WTr(L"즐겨찾기", L"Favorite"), BTN, 442, 432, 90, 28, IDC_FAVHOT); 
 
     // ---- 페이지 1: 키워드 ----
     g_lvKw = Mk(1, WC_LISTVIEWW, L"", LVST, 18, 44, 514, 340, IDC_LVKW);
     ListView_SetExtendedListViewStyle(g_lvKw, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+    if (g_imlFavState) ListView_SetImageList(g_lvKw, g_imlFavState, LVSIL_STATE);
     SetWindowSubclass(g_lvKw, LvScrollProc, 5, 0);
     AddCol(g_lvKw, 0, WTr(L"키워드", L"Keyword"), 150);
     AddCol(g_lvKw, 1, WTr(L"명령", L"Command"), 344);
     g_edKwK = Mk(1, L"EDIT", L"", EDST, 18, 396, 150, 24, IDC_EDKWK, WS_EX_CLIENTEDGE);
-    g_edKwC = Mk(1, L"EDIT", L"", EDST, 176, 396, 356, 24, IDC_EDKWC, WS_EX_CLIENTEDGE);
-    Mk(1, L"BUTTON", WTr(L"추가", L"Add"), BTN, 18, 432, 90, 28, IDC_KWADD);
-    Mk(1, L"BUTTON", WTr(L"수정", L"Modify"), BTN, 114, 432, 90, 28, IDC_KWMOD);
-    Mk(1, L"BUTTON", WTr(L"삭제", L"Delete"), BTN, 210, 432, 90, 28, IDC_KWDEL);
+    g_edKwC = Mk(1, L"EDIT", L"", EDST, 176, 396, 356, 24, IDC_EDKWC, WS_EX_CLIENTEDGE | WS_EX_ACCEPTFILES);
+    SetWindowSubclass(g_edKwC, CmdDropEditProc, 9, 0);
+    Mk(1, L"BUTTON", WTr(L"수정", L"Modify"), BTN, 250, 432, 90, 28, IDC_KWMOD);
+    Mk(1, L"BUTTON", WTr(L"삭제", L"Delete"), BTN, 346, 432, 90, 28, IDC_KWDEL);
+    Mk(1, L"BUTTON", WTr(L"즐겨찾기", L"Favorite"), BTN, 442, 432, 90, 28, IDC_KWFAV);
 
     // ---- 페이지 2: 프로그램 (좌: 카테고리 / 우: 세부 설정) ----
-    g_lbCat = Mk(2, L"LISTBOX", L"", LBS_NOTIFY | WS_BORDER | WS_TABSTOP, 18, 44, 130, 344, IDC_LBCAT);
+    g_lbCat = Mk(2, L"LISTBOX", L"", LBS_NOTIFY | WS_BORDER | WS_TABSTOP, 18, 44, 130, 400, IDC_LBCAT);
     SendMessageW(g_lbCat, LB_ADDSTRING, 0, (LPARAM)WTr(L"일반", L"General"));
     SendMessageW(g_lbCat, LB_ADDSTRING, 0, (LPARAM)WTr(L"외형", L"Appearance"));
     SendMessageW(g_lbCat, LB_SETCURSEL, 0, 0);
 
     // 카테고리 0: 일반
-    HWND grp = MkCat(g_catGeneral, L"BUTTON", WTr(L"실행", L"Startup & Hotkeys"), BS_GROUPBOX, 158, 44, 374, 160, 0);
-    g_chkStart = MkCat(g_catGeneral, L"BUTTON", WTr(L"윈도우 시작 시 실행", L"Run on Windows startup"), BS_AUTOCHECKBOX | WS_TABSTOP, 174, 76, 330, 24, IDC_CHKSTART);
-    MkCat(g_catGeneral, L"STATIC", WTr(L"글로벌 핫키", L"Global Hotkey"), SS_LEFT, 174, 118, 150, 20, 0);
-    g_edHotkey = MkCat(g_catGeneral, L"EDIT", L"", ES_AUTOHSCROLL | ES_CENTER | WS_TABSTOP, 334, 114, 160, 24, IDC_EDHOTKEY, WS_EX_CLIENTEDGE);
+    HWND grp = MkCat(g_catGeneral, L"BUTTON", WTr(L"실행", L"Startup & Hotkeys"), BS_GROUPBOX, 158, 44, 374, 228, 0);
+    g_chkStart = MkCat(g_catGeneral, L"BUTTON", WTr(L"윈도우 시작 시 실행", L"Run on Windows startup"), BS_AUTOCHECKBOX | WS_TABSTOP, 174, 72, 330, 22, IDC_CHKSTART);
+    g_chkShowFav = MkCat(g_catGeneral, L"BUTTON", WTr(L"실행 시 즐겨찾기 표시", L"Show favorites on launch"), BS_AUTOCHECKBOX | WS_TABSTOP, 174, 100, 330, 22, IDC_CHKSHOWFAV);
+    MkCat(g_catGeneral, L"STATIC", WTr(L"글로벌 핫키", L"Global Hotkey"), SS_LEFT, 174, 136, 150, 20, 0);
+    g_edHotkey = MkCat(g_catGeneral, L"EDIT", L"", ES_AUTOHSCROLL | ES_CENTER | WS_TABSTOP, 334, 132, 160, 24, IDC_EDHOTKEY, WS_EX_CLIENTEDGE);
     SetWindowSubclass(g_edHotkey, HkEditProc, 2, 0);
-    MkCat(g_catGeneral, L"STATIC", WTr(L"메뉴 핫키 호출 키", L"Menu Trigger Key"), SS_LEFT, 174, 154, 150, 20, 0);
-    g_edMenuHotkey = MkCat(g_catGeneral, L"EDIT", L"", ES_AUTOHSCROLL | ES_CENTER | WS_TABSTOP, 334, 150, 160, 24, IDC_EDMENUHOTKEY, WS_EX_CLIENTEDGE);
+    MkCat(g_catGeneral, L"STATIC", WTr(L"메뉴 핫키 호출 키", L"Menu Trigger Key"), SS_LEFT, 174, 172, 150, 20, 0);
+    g_edMenuHotkey = MkCat(g_catGeneral, L"EDIT", L"", ES_AUTOHSCROLL | ES_CENTER | WS_TABSTOP, 334, 168, 160, 24, IDC_EDMENUHOTKEY, WS_EX_CLIENTEDGE);
     SendMessageW(g_edMenuHotkey, EM_LIMITTEXT, 1, 0);
     SetWindowSubclass(g_edMenuHotkey, SingleKeyEditProc, 7, 0);
+    MkCat(g_catGeneral, L"STATIC", WTr(L"즐겨찾기 호출 키", L"Favorites Trigger Key"), SS_LEFT, 174, 208, 150, 20, 0);
+    g_edFavHotkey = MkCat(g_catGeneral, L"EDIT", L"", ES_AUTOHSCROLL | ES_CENTER | WS_TABSTOP, 334, 204, 160, 24, IDC_EDFAVHOTKEY, WS_EX_CLIENTEDGE);
+    SetWindowSubclass(g_edFavHotkey, FavKeyEditProc, 10, 0);
     SetWindowPos(grp, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-    HWND grpData = MkCat(g_catGeneral, L"BUTTON", WTr(L"설정 데이터", L"Settings Data"), BS_GROUPBOX, 158, 216, 374, 80, 0);
-    MkCat(g_catGeneral, L"BUTTON", WTr(L"내보내기", L"Export"), BTN, 174, 246, 110, 28, IDC_EXPORT);
-    MkCat(g_catGeneral, L"BUTTON", WTr(L"가져오기", L"Import"), BTN, 294, 246, 110, 28, IDC_IMPORT);
+    HWND grpData = MkCat(g_catGeneral, L"BUTTON", WTr(L"설정 데이터", L"Settings Data"), BS_GROUPBOX, 158, 282, 374, 76, 0);
+    MkCat(g_catGeneral, L"BUTTON", WTr(L"내보내기", L"Export"), BTN, 174, 310, 110, 28, IDC_EXPORT);
+    MkCat(g_catGeneral, L"BUTTON", WTr(L"가져오기", L"Import"), BTN, 294, 310, 110, 28, IDC_IMPORT);
     SetWindowPos(grpData, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-    HWND grpLang = MkCat(g_catGeneral, L"BUTTON", WTr(L"언어", L"Language"), BS_GROUPBOX, 158, 308, 374, 80, 0);
-    g_btnLangKo = MkCat(g_catGeneral, L"BUTTON", L"한국어", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP | WS_TABSTOP, 174, 338, 110, 28, IDC_LANGKO);
-    g_btnLangEn = MkCat(g_catGeneral, L"BUTTON", L"English", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_TABSTOP, 294, 338, 110, 28, IDC_LANGEN);
+    HWND grpLang = MkCat(g_catGeneral, L"BUTTON", WTr(L"언어", L"Language"), BS_GROUPBOX, 158, 368, 374, 76, 0);
+    g_btnLangKo = MkCat(g_catGeneral, L"BUTTON", L"한국어", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP | WS_TABSTOP, 174, 396, 110, 28, IDC_LANGKO);
+    g_btnLangEn = MkCat(g_catGeneral, L"BUTTON", L"English", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_TABSTOP, 294, 396, 110, 28, IDC_LANGEN);
     SetWindowPos(grpLang, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
     // 카테고리 1: 외형
@@ -780,15 +961,18 @@ static void BuildSettingsUI() {
         L"• 글로벌 핫키(기본: Alt+Q)를 누르면 런처 입력창이 열립니다.\r\n"
         L"• 키워드를 입력하고 Enter를 누르면 연결된 프로그램/URL이 실행됩니다.\r\n"
         L"• 메뉴 핫키 호출 키(기본: 0)를 입력하면 계층형 메뉴가 열립니다.\r\n"
+        L"• 즐겨찾기 호출 키(기본: Tab)를 누르면 즐겨찾기 목록이 열립니다.\r\n"
         L"• ESC 또는 최상위에서 ← / Backspace를 누르면 메뉴가 닫힙니다.\r\n"
         L"• 트레이 아이콘 우클릭으로 설정 창 열기 및 종료가 가능합니다.\r\n\r\n"
         L"[메뉴 핫키]\r\n"
         L"• 선택한 폴더의 하위에 추가됩니다. (선택 없음 → 최상위, 항목 선택 → 같은 레벨)\r\n"
         L"• 핫키를 비우고 추가하면 1~9, 0, a~z 순으로 자동 배정됩니다.\r\n"
+        L"• 명령 입력란에 파일이나 폴더를 드래그앤드롭하면 경로가 자동 입력됩니다.\r\n"
         L"• 셀 더블클릭 또는 F2로 직접 수정, Delete 키로 삭제, 드래그로 순서/폴더 이동이 가능합니다.\r\n"
         L"• 폴더 이름 1열 더블클릭 또는 ← / → 키로 폴더를 접고 펼칠 수 있습니다.\r\n\r\n"
         L"[키워드]\r\n"
         L"• 키워드의 첫 글자는 숫자로 시작할 수 없습니다.\r\n"
+        L"• 명령 입력란에 파일이나 폴더를 드래그앤드롭하면 경로가 자동 입력됩니다.\r\n"
         L"• 셀 더블클릭/F2로 수정, Delete 키로 삭제, 드래그로 순서 변경이 가능합니다.\r\n"
         L"• 명령 예: chrome.exe, C:\\Tools\\app.exe -arg, https://example.com";
     const wchar_t* helpEn =
@@ -796,15 +980,18 @@ static void BuildSettingsUI() {
         L"• Press the Global Hotkey (default: Alt+Q) to open the launcher.\r\n"
         L"• Type a keyword and press Enter to launch the command or URL.\r\n"
         L"• Type the Menu Trigger Key (default: 0) to open the cascading hotkey menu.\r\n"
+        L"• Press the Favorites Trigger Key (default: Tab) to toggle the favorites list.\r\n"
         L"• Press ESC or Left/Backspace at the root menu to close and reset.\r\n"
         L"• Right-click the tray icon to open Settings or exit mkRun.\r\n\r\n"
         L"[Menu Hotkeys]\r\n"
         L"• New items are added under the selected folder (or at the same level for items).\r\n"
         L"• Leave Key empty to auto-assign in order: 1-9, 0, then a-z.\r\n"
+        L"• Drag and drop a file or folder into the Command box to fill its path.\r\n"
         L"• Double-click or press F2 to edit inline, Delete to remove, drag to reorder/move.\r\n"
         L"• Double-click a folder name or press Left/Right to collapse/expand.\r\n\r\n"
         L"[Keywords]\r\n"
         L"• Keywords cannot start with a digit.\r\n"
+        L"• Drag and drop a file or folder into the Command box to fill its path.\r\n"
         L"• Double-click or press F2 to edit inline, Delete to remove, drag to reorder.\r\n"
         L"• Examples: chrome.exe, C:\\Tools\\app.exe -arg, https://example.com";
     Mk(3, L"EDIT", WTr(helpKo, helpEn), WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
@@ -819,8 +1006,10 @@ static void BuildSettingsUI() {
 
     // 값 채우기
     Button_SetCheck(g_chkStart, g_work.runOnStartup ? BST_CHECKED : BST_UNCHECKED);
+    Button_SetCheck(g_chkShowFav, g_work.showFavoritesOnLaunch ? BST_CHECKED : BST_UNCHECKED);
     SetWindowTextW(g_edHotkey, g_work.globalHotkey.c_str());
     SetWindowTextW(g_edMenuHotkey, g_work.menuHotkey.c_str());
+    SetWindowTextW(g_edFavHotkey, g_work.favHotkey.empty() ? L"Tab" : g_work.favHotkey.c_str());
     Button_SetCheck(g_btnLangKo, g_work.lang == L"en" ? BST_UNCHECKED : BST_CHECKED);
     Button_SetCheck(g_btnLangEn, g_work.lang == L"en" ? BST_CHECKED : BST_UNCHECKED);
     RefreshHot(L"");
@@ -841,9 +1030,11 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case IDC_ADDITEM: AddHot(false); break;
         case IDC_APPLYH: ApplyHot(); break;
         case IDC_DELH: DelHot(); break;
+        case IDC_FAVHOT: ToggleHotFav(); break;
         case IDC_KWADD: AddKw(); break;
         case IDC_KWMOD: ModKw(); break;
         case IDC_KWDEL: DelKw(); break;
+        case IDC_KWFAV: ToggleKwFav(); break;
         case IDC_EXPORT: DoExport(); break;
         case IDC_IMPORT: DoImport(); break;
         case IDC_BTNBORDERCLR: PickColor(g_work.borderColor, g_btnBorderClr); break;
@@ -893,7 +1084,20 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         NMHDR* nh = (NMHDR*)l;
         if (nh->idFrom == IDC_TAB && nh->code == TCN_SELCHANGE) SwitchTab(TabCtrl_GetCurSel(g_hTab));
         else if (nh->idFrom == IDC_LVHOT) {
-            if (nh->code == LVN_GETDISPINFOW) {
+            if (nh->code == NM_CUSTOMDRAW) {
+                NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)l;
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    int row = (int)cd->nmcd.dwItemSpec;
+                    if (cd->iSubItem == 1 && row >= 0 && row < (int)g_hrows.size() && IsHotkeyChanged(g_hrows[row].node))
+                        cd->clrTextBk = RGB(255, 200, 200);
+                    else
+                        cd->clrTextBk = CLR_DEFAULT;
+                    return CDRF_NEWFONT;
+                }
+                return CDRF_DODEFAULT;
+            } else if (nh->code == LVN_GETDISPINFOW) {
                 NMLVDISPINFOW* di = (NMLVDISPINFOW*)l;
                 if ((di->item.mask & LVIF_IMAGE) && di->item.iItem >= 0 && di->item.iItem < (int)g_hrows.size()) {
                     const Node* n = g_hrows[di->item.iItem].node;
@@ -957,6 +1161,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_edInline = nullptr; g_inlineLv = nullptr; g_inlineRow = -1; g_inlineCol = -1; g_inlineBusy = false;
         SetHotkeyCaptureMode(false);
         g_imlHot = nullptr;
+        if (g_imlFavState) { ImageList_Destroy(g_imlFavState); g_imlFavState = nullptr; }
         g_hSettings = nullptr;
         for (auto& p : g_pages) p.clear();
         g_catGeneral.clear();
@@ -969,7 +1174,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 void OpenSettings(int tab) {
     HideLauncher();
     if (!g_hSettings) {
-        if (!g_keepWork) g_work = g_cfg;
+        if (!g_keepWork) { g_work = g_cfg; CaptureOrigHotkeys(g_work.root); }
         POINT pt; GetCursorPos(&pt);
         MONITORINFO mi = {sizeof(mi)};
         GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);

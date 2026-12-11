@@ -5,15 +5,21 @@
 struct Node {
     std::wstring id;
     bool folder = false;
+    bool favorite = false;
     std::wstring hotkey, name, command;
     std::vector<Node> children;
     bool expanded = true;  // 런타임 전용(설정 창 트리 표시용)
 };
-struct Keyword { std::wstring keyword, command; };
+struct Keyword {
+    std::wstring keyword, command;
+    bool favorite = false;
+};
 struct Config {
     bool runOnStartup = false;
+    bool showFavoritesOnLaunch = false;
     std::wstring globalHotkey = L"Alt+Q";
     std::wstring menuHotkey = L"0";
+    std::wstring favHotkey = L"Tab";
     std::wstring lang = L"ko";
     COLORREF borderColor = RGB(255, 255, 255);
     COLORREF bgColor = RGB(0, 0, 0);

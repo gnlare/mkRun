@@ -29,6 +29,7 @@ struct MenuLevel {
     std::vector<Row> rows;
     int sel = 0, top = 0;
     bool isHot = false;
+    bool isFav = false;
 };
 static std::vector<MenuLevel> g_menus;
 static bool g_ignoreChange = false;
@@ -110,12 +111,25 @@ static void SetEditText(const std::wstring& t) {
     SendMessageW(g_hEdit, EM_SETSEL, (WPARAM)t.size(), (LPARAM)t.size());
     g_ignoreChange = false;
 }
-static bool IsHotMode() { return g_hot; }  // 키 입력마다 문자열을 새로 읽지 않도록 캐시 사용
+static bool IsHotMode() { return g_hot; }
 static bool ListVisible() { return !g_menus.empty() && g_menus[0].hwnd && IsWindowVisible(g_menus[0].hwnd); }
+static bool IsFavMode() { return !g_menus.empty() && g_menus[0].isFav && ListVisible(); }
+
+static bool IsFavTriggerVk(WPARAM vk) {
+    std::wstring fk = g_cfg.favHotkey.empty() ? L"Tab" : g_cfg.favHotkey;
+    if (_wcsicmp(fk.c_str(), L"Tab") == 0) return vk == VK_TAB;
+    if (_wcsicmp(fk.c_str(), L"Space") == 0) return vk == VK_SPACE;
+    return false;
+}
+static bool IsFavTriggerChar(wchar_t ch) {
+    std::wstring fk = g_cfg.favHotkey.empty() ? L"Tab" : g_cfg.favHotkey;
+    if (fk.size() == 1) return towlower(fk[0]) == towlower(ch);
+    return false;
+}
 
 static void PopMenusTo(size_t count) {
     while (g_menus.size() > count) {
-        if (g_menus.back().hwnd) {  // 파괴하지 않고 숨긴 뒤 풀로 반환 (재사용)
+        if (g_menus.back().hwnd) {
             ShowWindow(g_menus.back().hwnd, SW_HIDE);
             g_pool.push_back(g_menus.back().hwnd);
         }
@@ -146,6 +160,48 @@ static void PlaceUnderMain(HWND w, int rows) {
     int h = std::min(rows, MAX_VIS) * S(ROW_H) + 2;
     InvalidateRect(w, nullptr, FALSE);
     SetWindowPos(w, HWND_TOPMOST, rc.left, rc.bottom, rc.right - rc.left, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static void CollectFavNodesRec(const Node& parent, std::vector<Row>& out) {
+    for (const auto& ch : parent.children) {
+        if (ch.favorite) {
+            Row r;
+            r.name = ch.name;
+            r.command = ch.command;
+            r.folder = ch.folder;
+            r.node = &ch;
+            out.push_back(std::move(r));
+        }
+        if (ch.folder) CollectFavNodesRec(ch, out);
+    }
+}
+
+static void ShowFavoritesMenu(bool allowEmpty) {
+    PopMenusTo(0);
+    MenuLevel ml;
+    ml.parent = nullptr;
+    ml.isHot = false;
+    ml.isFav = true;
+    CollectFavNodesRec(g_cfg.root, ml.rows);
+    for (const auto& kw : g_cfg.keywords) {
+        if (kw.favorite) {
+            Row r;
+            r.name = kw.keyword;
+            r.command = kw.command;
+            ml.rows.push_back(std::move(r));
+        }
+    }
+    if (ml.rows.empty()) {
+        if (!allowEmpty) return;
+        Row r;
+        r.empty = true;
+        r.name = Tr(L"(즐겨찾기 없음)", L"(No Favorites)");
+        ml.rows.push_back(std::move(r));
+    }
+    ml.hwnd = AcquireMenuWnd();
+    g_hList = ml.hwnd;
+    PlaceUnderMain(ml.hwnd, (int)ml.rows.size());
+    g_menus.push_back(std::move(ml));
 }
 
 static void BuildHotRowsFor(const Node* parent, std::vector<Row>& out) {
@@ -224,11 +280,13 @@ void ShowLauncher() {
         SetForegroundWindow(g_hMain);
         SetFocus(g_hEdit);
     }
+    if (g_cfg.showFavoritesOnLaunch) ShowFavoritesMenu(false);
 }
 
 static void SyncEditFromMenus() {
     std::wstring t(1, MenuTriggerKey());
-    for (size_t i = 1; i < g_menus.size(); i++) t += g_menus[i].parent->hotkey;
+    for (size_t i = 1; i < g_menus.size(); i++)
+        if (g_menus[i].parent) t += g_menus[i].parent->hotkey;
     SetEditText(t);
 }
 
@@ -263,16 +321,18 @@ static void EnterFolder(const Node* n, int folderRowIdx) {
     InvalidateRect(ml.hwnd, nullptr, FALSE);
     SetWindowPos(ml.hwnd, HWND_TOPMOST, x, y, w, nh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     g_menus.push_back(std::move(ml));
-    SetEditText(GetEditText() + n->hotkey);
+    if (par.isFav) SetEditText(std::wstring(1, MenuTriggerKey()) + n->hotkey);
+    else SetEditText(GetEditText() + n->hotkey);
 }
 static void GoUp() {
-    if (g_menus.size() <= 1) {  // 최상위에서 뒤로 = 핫키 모드 종료
+    if (g_menus.size() <= 1) {
         SetEditText(L"");
         PopMenusTo(0);
         return;
     }
     PopMenusTo(g_menus.size() - 1);
-    SyncEditFromMenus();
+    if (g_menus.back().isFav) SetEditText(L"");
+    else SyncEditFromMenus();
 }
 static void ExecuteRow(int i) {
     if (g_menus.empty()) return;
@@ -280,7 +340,7 @@ static void ExecuteRow(int i) {
     if (i < 0 || i >= (int)cur.rows.size()) return;
     Row r = cur.rows[i];
     if (r.empty) return;
-    if (cur.isHot && r.folder) { EnterFolder(r.node, i); return; }
+    if ((cur.isHot || cur.isFav) && r.folder) { EnterFolder(r.node, i); return; }
     HideLauncher();
     RunCommand(r.command);
 }
@@ -329,6 +389,8 @@ static void OnEditChanged() {
 // 텍스트 박스 서브클래스 -------------------------------------------------------
 static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     switch (m) {
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS;
     case WM_CONTEXTMENU:
         ShowCtxMenu(g_hMain);
         return 0;
@@ -337,6 +399,14 @@ static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
         break;
     case WM_KEYDOWN: {
         bool hot = IsHotMode();
+        if (!hot && IsFavTriggerVk(w)) {
+            if (IsFavMode()) PopMenusTo(0);
+            else {
+                if (!GetEditText().empty()) SetEditText(L"");
+                ShowFavoritesMenu(true);
+            }
+            return 0;
+        }
         switch (w) {
         case VK_ESCAPE:
             if (ListVisible()) {
@@ -351,22 +421,24 @@ static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
             return 0;
         case VK_BACK:
             if (hot) { GoUp(); return 0; }
+            if (IsFavMode()) { PopMenusTo(0); return 0; }
             break;
         case VK_LEFT:
             if (hot) { GoUp(); return 0; }
             break;
         case VK_RIGHT:
-            if (hot) {
+            if (hot || IsFavMode()) {
                 if (!g_menus.empty()) {
                     const MenuLevel& cur = g_menus.back();
                     if (cur.sel >= 0 && cur.sel < (int)cur.rows.size() && cur.rows[cur.sel].folder)
                         EnterFolder(cur.rows[cur.sel].node, cur.sel);
                 }
-                return 0;
+                if (hot) return 0;
             }
             break;
         case VK_DELETE: case VK_HOME: case VK_END: case VK_INSERT:
             if (hot) return 0;
+            if (IsFavMode() && w == VK_DELETE) { PopMenusTo(0); return 0; }
             break;
         }
         break;
@@ -374,7 +446,15 @@ static LRESULT CALLBACK EditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
     case WM_SYSCHAR:
         return 0;
     case WM_CHAR:
-        if (w == VK_RETURN || w == VK_ESCAPE) return 0;
+        if (w == VK_RETURN || w == VK_ESCAPE || w == VK_TAB) return 0;
+        if (!IsHotMode() && IsFavTriggerChar((wchar_t)w)) {
+            if (IsFavMode()) PopMenusTo(0);
+            else {
+                if (!GetEditText().empty()) SetEditText(L"");
+                ShowFavoritesMenu(true);
+            }
+            return 0;
+        }
         if (IsHotMode()) {
             if (w >= 32 && w != 127 && w != L' ') HandleDigit((wchar_t)w);
             return 0;
@@ -412,11 +492,16 @@ static void PaintList(HWND h) {
             LineTo(dc, rr.left + S(33), rr.bottom - S(4));
             SelectObject(dc, op);
             nr.left = rr.left + S(40);
+        } else if (ml.isFav && !r.empty) {
+            RECT sr = {rr.left + S(6), rr.top, rr.left + S(22), rr.bottom};
+            SetTextColor(dc, RGB(255, 200, 40));
+            DrawTextW(dc, L"★", -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            nr.left = rr.left + S(24);
         } else nr.left = rr.left + S(8);
         nr.right = rr.right - (r.folder ? S(26) : S(6));
         SetTextColor(dc, r.empty ? RGB(130, 130, 130) : RGB(255, 255, 255));
         DrawTextW(dc, r.name.c_str(), -1, &nr, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        if (ml.isHot && r.folder) {  // 하위 항목 있음 아이콘 (▶)
+        if ((ml.isHot || ml.isFav) && r.folder) {  // 하위 항목 있음 아이콘 (▶)
             int cx = rr.right - S(14), cy = (rr.top + rr.bottom) / 2;
             POINT pts[3] = {{cx - S(3), cy - S(5)}, {cx - S(3), cy + S(5)}, {cx + S(4), cy}};
             HGDIOBJ obr = SelectObject(dc, g_gdi.whiteBr), opn = SelectObject(dc, g_gdi.whitePen);

@@ -25,6 +25,7 @@ static void LoadNode(const JV& j, Node& n) {
         return L"";
     };
     n.folder = (gs("type") == L"folder");
+    if (const JV* fv = j.get("favorite"); fv && fv->t == JV::Bool) n.favorite = fv->b;
     n.hotkey = gs("hotkey");
     n.name = gs("name");
     n.command = n.folder ? L"" : gs("command");
@@ -43,6 +44,7 @@ static void WriteNode(std::string& o, const Node& n, int ind) {
     o += pad + "{\n";
     o += p2 + "\"id\": ";       JEsc(o, WToU8(n.id));      o += ",\n";
     o += p2 + "\"type\": ";     JEsc(o, n.folder ? "folder" : "item"); o += ",\n";
+    o += p2 + "\"favorite\": "; o += (n.favorite ? "true" : "false");   o += ",\n";
     o += p2 + "\"hotkey\": ";   JEsc(o, WToU8(n.hotkey));  o += ",\n";
     o += p2 + "\"name\": ";     JEsc(o, WToU8(n.name));    o += ",\n";
     o += p2 + "\"command\": ";
@@ -92,8 +94,8 @@ static bool WriteAll(const std::wstring& path, const std::string& data) {
 
 static Config DefaultConfig() {
     Config c;
-    c.keywords.push_back({L"메모장", L"notepad.exe"});
-    c.keywords.push_back({L"calc", L"calc.exe"});
+    c.keywords.push_back({L"메모장", L"notepad.exe", false});
+    c.keywords.push_back({L"calc", L"calc.exe", false});
     Node a; a.folder = false; a.hotkey = L"1"; a.name = L"메모장"; a.command = L"notepad.exe";
     Node f; f.folder = true; f.hotkey = L"2"; f.name = L"도구";
     Node b; b.hotkey = L"1"; b.name = L"계산기"; b.command = L"calc.exe";
@@ -128,10 +130,13 @@ bool LoadConfigFrom(const std::wstring& path, Config& out) {
     c.root.folder = true;
     if (const JV* g = root.get("general")) {
         if (const JV* v = g->get("run_on_startup")) c.runOnStartup = (v->t == JV::Bool && v->b);
+        if (const JV* v = g->get("show_favorites_on_launch")) c.showFavoritesOnLaunch = (v->t == JV::Bool && v->b);
         if (const JV* v = g->get("global_hotkey")) if (v->t == JV::Str && !v->s.empty()) c.globalHotkey = U8ToW(v->s);
         if (const JV* v = g->get("menu_hotkey")) if (v->t == JV::Str && !v->s.empty()) c.menuHotkey = U8ToW(v->s);
+        if (const JV* v = g->get("fav_hotkey")) if (v->t == JV::Str && !v->s.empty()) c.favHotkey = U8ToW(v->s);
         if (const JV* v = g->get("lang")) if (v->t == JV::Str && (v->s == "ko" || v->s == "en")) c.lang = U8ToW(v->s);
     }
+    if (c.favHotkey.empty()) c.favHotkey = L"Tab";
     if (const JV* a = root.get("appearance")) {
         if (const JV* v = a->get("border_color")) if (v->t == JV::Str) HexToColor(v->s, c.borderColor);
         if (const JV* v = a->get("bg_color")) if (v->t == JV::Str) HexToColor(v->s, c.bgColor);
@@ -139,8 +144,9 @@ bool LoadConfigFrom(const std::wstring& path, Config& out) {
     if (const JV* k = root.get("keywords"); k && k->t == JV::Arr)
         for (auto& e : k->vals) {
             if (e.t != JV::Obj) continue;
-            const JV* a = e.get("keyword"); const JV* b = e.get("command");
-            if (a && b && a->t == JV::Str && b->t == JV::Str) c.keywords.push_back({U8ToW(a->s), U8ToW(b->s)});
+            const JV* a = e.get("keyword"); const JV* b = e.get("command"); const JV* fv = e.get("favorite");
+            if (a && b && a->t == JV::Str && b->t == JV::Str)
+                c.keywords.push_back({U8ToW(a->s), U8ToW(b->s), (fv && fv->t == JV::Bool && fv->b)});
         }
     if (const JV* h = root.get("hotkeys"); h && h->t == JV::Arr)
         for (auto& e : h->vals) {
@@ -162,10 +168,14 @@ void LoadConfig() {
 bool SaveConfigTo(const Config& cfg, const std::wstring& path) {
     std::string o = "{\n  \"general\": {\n    \"run_on_startup\": ";
     o += cfg.runOnStartup ? "true" : "false";
+    o += ",\n    \"show_favorites_on_launch\": ";
+    o += cfg.showFavoritesOnLaunch ? "true" : "false";
     o += ",\n    \"global_hotkey\": ";
     JEsc(o, WToU8(cfg.globalHotkey));
     o += ",\n    \"menu_hotkey\": ";
     JEsc(o, WToU8(cfg.menuHotkey));
+    o += ",\n    \"fav_hotkey\": ";
+    JEsc(o, WToU8(cfg.favHotkey.empty() ? L"Tab" : cfg.favHotkey));
     o += ",\n    \"lang\": ";
     JEsc(o, WToU8(cfg.lang));
     o += "\n  },\n  \"appearance\": {\n    \"border_color\": ";
@@ -179,6 +189,7 @@ bool SaveConfigTo(const Config& cfg, const std::wstring& path) {
         for (size_t i = 0; i < cfg.keywords.size(); i++) {
             o += "    { \"keyword\": "; JEsc(o, WToU8(cfg.keywords[i].keyword));
             o += ", \"command\": ";     JEsc(o, WToU8(cfg.keywords[i].command));
+            o += ", \"favorite\": ";    o += (cfg.keywords[i].favorite ? "true" : "false");
             o += (i + 1 < cfg.keywords.size()) ? " },\n" : " }\n";
         }
         o += "  ]";
@@ -200,4 +211,3 @@ bool SaveConfigTo(const Config& cfg, const std::wstring& path) {
 bool SaveConfig() {
     return SaveConfigTo(g_cfg, CfgPath(true));
 }
-
